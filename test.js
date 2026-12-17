@@ -482,29 +482,50 @@ async function mainFlow() {
     check('reject -> both sides get rejected', !!rejHost && !!rejCtrl);
 
     ctrl3.sendText({ t: 'join', code: created2.code, name: 'متحكم٣', device: 'Y' });
-    await ctrl3.waitText('waiting');
+    const waiting3 = await ctrl3.waitText('waiting');
     await host2.waitText('request');
     check('same code can be joined again after reject', true);
+    check('waiting carries resume token', typeof waiting3.token === 'string' && waiting3.token.length >= 32);
+    check('created carries resume token', typeof created2.token === 'string' && created2.token.length >= 32);
 
-    ctrl3.destroy(); // controller vanishes while pending
-    const left1 = await host2.waitText('peer_left');
-    check('pending controller disconnect -> host peer_left', left1.t === 'peer_left');
+    // Exact 1.6 failure: host socket dies while approve screen is up
+    // (host went to Android accessibility settings). Session must survive.
+    host2.destroy();
+    const off1 = await ctrl3.waitText('peer_offline');
+    check('pending host disconnect -> controller peer_offline (not ended)', off1.t === 'peer_offline');
 
-    const ctrl4 = await RawWS.connect(port);
-    ctrl4.sendText({ t: 'join', code: created2.code, name: 'متحكم٤', device: 'Z' });
-    await ctrl4.waitText('waiting');
-    await host2.waitText('request');
-    check('host still waiting on same code after pending peer_left', true);
-    host2.sendText({
+    const host3 = await RawWS.connect(port);
+    host3.sendText({ t: 'resume', code: created2.code, role: 'host', token: 'wrong-token' });
+    const badResume = await host3.waitText('error');
+    check('resume with wrong token -> resume_failed', badResume.msg === 'resume_failed');
+    host3.sendText({ t: 'resume', code: created2.code, role: 'host', token: created2.token });
+    const reqAgain = await host3.waitText('request');
+    check('host resume -> request re-sent', reqAgain.name === 'متحكم٣');
+    const back1 = await ctrl3.waitText('peer_back');
+    check('controller told peer_back', back1.t === 'peer_back');
+
+    host3.sendText({
       t: 'approve',
       perms: { view: true, touch: true, files: true, voice: true, clipboard: true },
     });
-    await host2.waitText('approved');
-    await ctrl4.waitText('approved');
+    await host3.waitText('approved');
+    await ctrl3.waitText('approved');
+    check('approve works after host resume', true);
 
-    host2.destroy(); // host vanishes mid-session
-    const left2 = await ctrl4.waitText('peer_left');
-    check('approved host disconnect -> controller peer_left', left2.t === 'peer_left');
+    ctrl3.destroy(); // controller vanishes mid-session
+    const off2 = await host3.waitText('peer_offline');
+    check('approved controller disconnect -> host peer_offline', off2.t === 'peer_offline');
+    const ctrl4 = await RawWS.connect(port);
+    ctrl4.sendText({ t: 'resume', code: created2.code, role: 'controller', token: waiting3.token });
+    const ctrlApproved2 = await ctrl4.waitText('approved');
+    check('controller resume -> approved re-sent', ctrlApproved2.perms.touch === true);
+    await host3.waitText('peer_back');
+    ctrl4.sendText({ t: 'gesture', kind: 'tap', x: 0.3, y: 0.4 });
+    const g2 = await host3.waitText('gesture');
+    check('relay works after resume', g2.kind === 'tap');
+    ctrl4.sendText({ t: 'end' });
+    await host3.waitText('ended');
+    host3.close();
     ctrl4.close();
 
     await sleep(200);
