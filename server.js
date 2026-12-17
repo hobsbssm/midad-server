@@ -466,12 +466,17 @@ function handleTextMessage(conn, text) {
 
     case 'approve': {
       const s = conn.session;
-      if (!s || conn.role !== 'host' || s.state !== 'pending' || !s.controller) {
+      // Idempotent: a host re-sending approve (lost ack / double tap)
+      // gets the approved state re-sent instead of invalid_state,
+      // which previously left the approve screen looking dead.
+      if (!s || conn.role !== 'host' || !s.controller ||
+          (s.state !== 'pending' && s.state !== 'approved')) {
         return conn.sendError('invalid_state');
       }
+      const first = s.state === 'pending';
       s.perms = coercePerms(msg.perms);
       s.state = 'approved';
-      audit('approved');
+      if (first) audit('approved');
       s.host.sendText({
         t: 'approved',
         perms: s.perms,
@@ -679,7 +684,7 @@ function healthReport() {
   return {
     status: 'ok',
     service: 'midad-server',
-    version: '1.4',
+    version: '1.5',
     uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
     connections: connections.size,
     sessions: { ...byState, total: sessions.size },
@@ -754,7 +759,7 @@ server.on('upgrade', (req, socket, head) => {
   // Greet immediately: the app waits for this hello before sending
   // create/join, so a half-open upgrade can never sit silently with
   // no session code (the 1.3 hang seen on the user's phone).
-  conn.sendText({ t: 'hello', service: 'midad-server', version: '1.4' });
+  conn.sendText({ t: 'hello', service: 'midad-server', version: '1.5' });
   // A connection that never sends create/join is a zombie: close it so
   // the app's watchdog reconnects instead of waiting forever.
   conn.idleTimer = setTimeout(() => {
