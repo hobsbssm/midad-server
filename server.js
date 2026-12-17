@@ -1,0 +1,812 @@
+'use strict';
+
+/*
+ * Midad signaling & relay server — خادم إشارة وترحيل مداد
+ *
+ * Zero-dependency Node.js server. WebSocket (RFC 6455) is implemented by
+ * hand on top of the HTTP upgrade: handshake, masked-frame decoding,
+ * fragmentation, ping/pong, large text/binary frames (up to 2 MB).
+ *
+ * The server only relays between a host (the phone being helped) and a
+ * controller (the helper). It never stores screen frames, audio, files,
+ * or clipboard content. Permissions granted by the host are enforced here,
+ * server-side: anything not allowed is dropped.
+ */
+
+const http = require('http');
+const crypto = require('crypto');
+const { TextDecoder } = require('util');
+
+// ------------------------------------------------------------------ config
+
+const PORT = process.env.PORT || 3000;
+// Join-code lifetime. CODE_TTL_MS exists mainly so tests can use a short
+// TTL; the production default is 15 minutes.
+const CODE_TTL_MS =
+  parseInt(process.env.CODE_TTL_MS || '', 10) > 0
+    ? parseInt(process.env.CODE_TTL_MS, 10)
+    : 15 * 60 * 1000;
+const MAX_PAYLOAD = 2 * 1024 * 1024; // 2 MB per reassembled message
+const MAX_CONNECTIONS = 1000;
+const RATE_LIMIT_MAX = 10; // failed join attempts …
+const RATE_LIMIT_WINDOW_MS = 60 * 1000; // … per IP per minute
+const HEARTBEAT_MS = 30 * 1000;
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+// No ambiguous characters (no 0/O, 1/I/L): codes are read aloud / typed.
+const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const utf8Strict = new TextDecoder('utf-8', { fatal: true });
+
+// ------------------------------------------------------------------- state
+
+const sessions = new Map(); // code -> session
+const connections = new Set(); // WSConnection
+const joinFailures = new Map(); // ip -> [timestamps of failed joins]
+const expiredCodes = new Map(); // code -> when it expired (for error kind)
+const startedAt = Date.now();
+
+// In-memory audit: event counts + a capped ring of {event, at}.
+// No names, codes, IPs or content are recorded. /health exposes counts only.
+const auditCounts = {
+  created: 0,
+  joined: 0,
+  approved: 0,
+  rejected: 0,
+  ended: 0,
+  expired: 0,
+  peer_left: 0,
+};
+const auditLog = [];
+function audit(event) {
+  if (event in auditCounts) auditCounts[event] += 1;
+  auditLog.push({ event, at: Date.now() });
+  if (auditLog.length > 1000) auditLog.splice(0, auditLog.length - 1000);
+}
+
+// ------------------------------------------------------------- WS framing
+
+function encodeFrame(opcode, payload) {
+  const len = payload.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.alloc(2);
+    header[1] = len;
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  header[0] = 0x80 | opcode; // FIN + opcode; server frames are never masked
+  return Buffer.concat([header, payload]);
+}
+
+class WSConnection {
+  constructor(socket, ip) {
+    this.socket = socket;
+    this.ip = ip;
+    this.buffer = Buffer.alloc(0);
+    this.fragOpcode = 0; // 0 = no fragmented message in progress
+    this.fragChunks = [];
+    this.fragSize = 0;
+    this.session = null;
+    this.role = null; // 'host' | 'controller'
+    this.info = { name: '', device: '' };
+    this.alive = true; // heartbeat: set false on ping, true on pong
+    this.closed = false;
+  }
+
+  sendFrame(opcode, payload) {
+    if (this.closed || this.socket.destroyed) return;
+    try {
+      this.socket.write(encodeFrame(opcode, payload));
+    } catch (_) {
+      /* socket already gone; close handler cleans up */
+    }
+  }
+
+  sendText(obj) {
+    this.sendFrame(0x1, Buffer.from(JSON.stringify(obj), 'utf8'));
+  }
+
+  sendBinary(buf) {
+    this.sendFrame(0x2, buf);
+  }
+
+  sendError(msg) {
+    this.sendText({ t: 'error', msg });
+  }
+
+  // Protocol-level close: send a close frame, then end the socket.
+  close(code, reason) {
+    if (this.closed) return;
+    this.closed = true;
+    const reasonBuf = Buffer.from(reason || '', 'utf8').subarray(0, 123);
+    const payload = Buffer.alloc(2 + reasonBuf.length);
+    payload.writeUInt16BE(code || 1000, 0);
+    reasonBuf.copy(payload, 2);
+    try {
+      this.socket.write(encodeFrame(0x8, payload));
+      this.socket.end();
+    } catch (_) {
+      /* ignore */
+    }
+    const t = setTimeout(() => this.socket.destroy(), 1000);
+    if (t.unref) t.unref();
+  }
+
+  terminate() {
+    if (this.closed) return;
+    this.closed = true;
+    this.socket.destroy();
+  }
+
+  feed(chunk) {
+    this.buffer = this.buffer.length
+      ? Buffer.concat([this.buffer, chunk])
+      : chunk;
+    // Parse as many complete frames as the buffer currently holds.
+    for (;;) {
+      const frame = this.tryParseFrame();
+      if (!frame) return; // incomplete, or connection closing
+      if (!this.handleFrame(frame)) return;
+    }
+  }
+
+  // Returns a frame {fin, opcode, payload}, or null when more bytes are
+  // needed (or after initiating a protocol close).
+  tryParseFrame() {
+    const buf = this.buffer;
+    if (buf.length < 2) return null;
+    const b0 = buf[0];
+    const b1 = buf[1];
+    const fin = (b0 & 0x80) !== 0;
+    const rsv = b0 & 0x70;
+    const opcode = b0 & 0x0f;
+    const masked = (b1 & 0x80) !== 0;
+    let len = b1 & 0x7f;
+    let offset = 2;
+
+    if (rsv !== 0) return this.protocolError(1002, 'rsv bits set');
+    if (!masked) return this.protocolError(1002, 'client frame not masked');
+
+    if (len === 126) {
+      if (buf.length < offset + 2) return null;
+      len = buf.readUInt16BE(offset);
+      offset += 2;
+    } else if (len === 127) {
+      if (buf.length < offset + 8) return null;
+      const bigLen = buf.readBigUInt64BE(offset);
+      offset += 8;
+      if (bigLen > BigInt(MAX_PAYLOAD)) {
+        return this.protocolError(1009, 'message too large');
+      }
+      len = Number(bigLen);
+    }
+    if (len > MAX_PAYLOAD) {
+      return this.protocolError(1009, 'message too large');
+    }
+
+    const isControl = opcode >= 0x8;
+    if (isControl && (!fin || len > 125)) {
+      return this.protocolError(1002, 'invalid control frame');
+    }
+
+    if (buf.length < offset + 4) return null; // mask key
+    const maskKey = buf.subarray(offset, offset + 4);
+    offset += 4;
+    if (buf.length < offset + len) return null; // payload incomplete
+
+    const payload = Buffer.alloc(len);
+    for (let i = 0; i < len; i++) {
+      payload[i] = buf[offset + i] ^ maskKey[i & 3];
+    }
+    this.buffer = buf.subarray(offset + len);
+    return { fin, opcode, payload };
+  }
+
+  protocolError(code, reason) {
+    this.close(code, reason);
+    return null;
+  }
+
+  // Returns false when parsing should stop (connection closing).
+  handleFrame({ fin, opcode, payload }) {
+    switch (opcode) {
+      case 0x8: {
+        // Close: echo a close frame, end socket. Session cleanup runs
+        // from the socket 'close' handler.
+        if (!this.closed) {
+          this.closed = true;
+          try {
+            this.socket.write(encodeFrame(0x8, payload.subarray(0, 125)));
+            this.socket.end();
+          } catch (_) {
+            /* ignore */
+          }
+          const t = setTimeout(() => this.socket.destroy(), 1000);
+          if (t.unref) t.unref();
+        }
+        return false;
+      }
+      case 0x9: // ping -> pong with identical payload
+        this.sendFrame(0xa, payload);
+        return true;
+      case 0xa: // pong
+        this.alive = true;
+        return true;
+      case 0x1:
+      case 0x2: {
+        if (this.fragOpcode !== 0) {
+          this.close(1002, 'new message during fragmented message');
+          return false;
+        }
+        if (fin) return this.deliver(opcode, payload);
+        this.fragOpcode = opcode;
+        this.fragChunks = [payload];
+        this.fragSize = payload.length;
+        return true;
+      }
+      case 0x0: {
+        if (this.fragOpcode === 0) {
+          this.close(1002, 'continuation without start');
+          return false;
+        }
+        this.fragChunks.push(payload);
+        this.fragSize += payload.length;
+        if (this.fragSize > MAX_PAYLOAD) {
+          this.close(1009, 'message too large');
+          return false;
+        }
+        if (!fin) return true;
+        const full = Buffer.concat(this.fragChunks, this.fragSize);
+        const op = this.fragOpcode;
+        this.fragOpcode = 0;
+        this.fragChunks = [];
+        this.fragSize = 0;
+        return this.deliver(op, full);
+      }
+      default:
+        this.close(1002, 'reserved opcode');
+        return false;
+    }
+  }
+
+  deliver(opcode, payload) {
+    if (opcode === 0x1) {
+      let text;
+      try {
+        text = utf8Strict.decode(payload);
+      } catch (_) {
+        this.close(1007, 'invalid utf-8');
+        return false;
+      }
+      handleTextMessage(this, text);
+    } else {
+      handleBinaryMessage(this, payload);
+    }
+    return true;
+  }
+}
+
+// ---------------------------------------------------------- session logic
+
+function generateCode() {
+  for (;;) {
+    let raw = '';
+    for (let i = 0; i < 8; i++) {
+      raw += CODE_ALPHABET[crypto.randomInt(CODE_ALPHABET.length)];
+    }
+    const code = raw.slice(0, 4) + '-' + raw.slice(4);
+    if (!sessions.has(code)) return code;
+  }
+}
+
+function normalizeCode(input) {
+  if (typeof input !== 'string') return null;
+  let c = input.trim().toUpperCase().replace(/\s+/g, '');
+  if (/^[A-Z2-9]{8}$/.test(c)) c = c.slice(0, 4) + '-' + c.slice(4);
+  return /^[A-Z2-9]{4}-[A-Z2-9]{4}$/.test(c) ? c : null;
+}
+
+function cleanInfo(msg) {
+  const clean = (v) =>
+    typeof v === 'string' ? v.trim().slice(0, 64) : '';
+  return { name: clean(msg.name), device: clean(msg.device) };
+}
+
+function coercePerms(input, base) {
+  const perms = base
+    ? { ...base }
+    : { view: false, touch: false, files: false, voice: false, clipboard: false };
+  if (input && typeof input === 'object') {
+    for (const key of Object.keys(perms)) {
+      if (typeof input[key] === 'boolean') perms[key] = input[key];
+    }
+  }
+  return perms;
+}
+
+function peerOf(conn) {
+  const s = conn.session;
+  if (!s) return null;
+  return conn.role === 'host' ? s.controller : s.host;
+}
+
+// Remove a session entirely and detach both connections (sockets stay open,
+// so either side can immediately create/join a new session).
+function destroySession(session) {
+  if (session.timer) clearTimeout(session.timer);
+  sessions.delete(session.code);
+  for (const conn of [session.host, session.controller]) {
+    if (conn && conn.session === session) {
+      conn.session = null;
+      conn.role = null;
+    }
+  }
+  session.controller = null;
+}
+
+function expireSession(session) {
+  expiredCodes.set(session.code, Date.now());
+  audit('expired');
+  const host = session.host;
+  const controller = session.controller;
+  destroySession(session);
+  if (host) host.sendText({ t: 'ended', reason: 'expired' });
+  if (controller) controller.sendText({ t: 'ended', reason: 'expired' });
+}
+
+function rateLimited(ip) {
+  const now = Date.now();
+  const list = (joinFailures.get(ip) || []).filter(
+    (ts) => now - ts < RATE_LIMIT_WINDOW_MS
+  );
+  joinFailures.set(ip, list);
+  return list.length >= RATE_LIMIT_MAX;
+}
+
+function recordJoinFailure(ip) {
+  const list = joinFailures.get(ip) || [];
+  list.push(Date.now());
+  joinFailures.set(ip, list);
+}
+
+function handleTextMessage(conn, text) {
+  let msg;
+  try {
+    msg = JSON.parse(text);
+  } catch (_) {
+    conn.sendError('bad_json');
+    return;
+  }
+  if (!msg || typeof msg.t !== 'string') {
+    conn.sendError('bad_json');
+    return;
+  }
+
+  switch (msg.t) {
+    case 'create': {
+      if (conn.session) return conn.sendError('already_in_session');
+      const code = generateCode();
+      const session = {
+        code,
+        host: conn,
+        controller: null,
+        state: 'waiting', // waiting | pending | approved
+        perms: coercePerms(null),
+        paused: false,
+        expiresAt: Date.now() + CODE_TTL_MS,
+        timer: null,
+      };
+      // The code is a join window: if nobody was approved within the TTL,
+      // the session dies. An approved session is never cut off by the TTL.
+      session.timer = setTimeout(() => {
+        if (sessions.get(code) === session && session.state !== 'approved') {
+          expireSession(session);
+        }
+      }, CODE_TTL_MS);
+      if (session.timer.unref) session.timer.unref();
+      sessions.set(code, session);
+      conn.session = session;
+      conn.role = 'host';
+      conn.info = cleanInfo(msg);
+      audit('created');
+      conn.sendText({
+        t: 'created',
+        code,
+        expiresAt: new Date(session.expiresAt).toISOString(),
+      });
+      return;
+    }
+
+    case 'join': {
+      if (conn.session) return conn.sendError('already_in_session');
+      if (rateLimited(conn.ip)) return conn.sendError('rate_limited');
+      const code = normalizeCode(msg.code);
+      const session = code ? sessions.get(code) : undefined;
+      if (!session) {
+        recordJoinFailure(conn.ip);
+        return conn.sendError(
+          code && expiredCodes.has(code) ? 'expired_code' : 'invalid_code'
+        );
+      }
+      if (session.state !== 'approved' && Date.now() > session.expiresAt) {
+        expireSession(session);
+        recordJoinFailure(conn.ip);
+        return conn.sendError('expired_code');
+      }
+      if (session.controller) {
+        recordJoinFailure(conn.ip);
+        return conn.sendError('session_busy');
+      }
+      session.controller = conn;
+      session.state = 'pending';
+      conn.session = session;
+      conn.role = 'controller';
+      conn.info = cleanInfo(msg);
+      audit('joined');
+      session.host.sendText({
+        t: 'request',
+        name: conn.info.name,
+        device: conn.info.device,
+      });
+      conn.sendText({ t: 'waiting' });
+      return;
+    }
+
+    case 'approve': {
+      const s = conn.session;
+      if (!s || conn.role !== 'host' || s.state !== 'pending' || !s.controller) {
+        return conn.sendError('invalid_state');
+      }
+      s.perms = coercePerms(msg.perms);
+      s.state = 'approved';
+      audit('approved');
+      s.host.sendText({
+        t: 'approved',
+        perms: s.perms,
+        peer: { name: s.controller.info.name, device: s.controller.info.device },
+      });
+      s.controller.sendText({
+        t: 'approved',
+        perms: s.perms,
+        peer: { name: s.host.info.name, device: s.host.info.device },
+      });
+      return;
+    }
+
+    case 'reject': {
+      const s = conn.session;
+      if (!s || conn.role !== 'host' || s.state !== 'pending' || !s.controller) {
+        return conn.sendError('invalid_state');
+      }
+      const controller = s.controller;
+      s.controller = null;
+      s.state = 'waiting';
+      controller.session = null;
+      controller.role = null;
+      audit('rejected');
+      conn.sendText({ t: 'rejected' });
+      controller.sendText({ t: 'rejected' });
+      return;
+    }
+
+    case 'perms': {
+      const s = conn.session;
+      if (!s || conn.role !== 'host') return;
+      s.perms = coercePerms(msg.perms, s.perms);
+      if (s.controller) s.controller.sendText({ t: 'perms', perms: s.perms });
+      return;
+    }
+
+    case 'pause': {
+      const s = conn.session;
+      if (!s || conn.role !== 'host') return;
+      s.paused = msg.on === true;
+      if (s.controller) s.controller.sendText({ t: 'pause', on: s.paused });
+      return;
+    }
+
+    case 'end': {
+      const s = conn.session;
+      if (!s) return;
+      const peer = peerOf(conn);
+      audit('ended');
+      destroySession(s);
+      if (peer) peer.sendText({ t: 'ended' });
+      return;
+    }
+
+    // Controller commands: relayed to the host only when permitted.
+    case 'gesture':
+    case 'nav':
+    case 'text': {
+      const s = conn.session;
+      if (!s || conn.role !== 'controller' || s.state !== 'approved') return;
+      if (!s.perms.touch) return; // dropped: no touch permission
+      s.host.sendText(msg);
+      return;
+    }
+
+    case 'quality': {
+      const s = conn.session;
+      if (!s || conn.role !== 'controller' || s.state !== 'approved') return;
+      s.host.sendText(msg); // always relayed after approval
+      return;
+    }
+
+    // File transfer signaling: either direction, gated by the files perm.
+    case 'file_offer':
+    case 'file_accept':
+    case 'file_reject':
+    case 'file_done': {
+      const s = conn.session;
+      if (!s || s.state !== 'approved' || !s.perms.files) return;
+      const peer = peerOf(conn);
+      if (peer) peer.sendText(msg);
+      return;
+    }
+
+    // Clipboard sync: either direction, gated by the clipboard perm.
+    case 'clipboard': {
+      const s = conn.session;
+      if (!s || s.state !== 'approved' || !s.perms.clipboard) return;
+      const peer = peerOf(conn);
+      if (peer) peer.sendText(msg);
+      return;
+    }
+
+    default:
+      // Unknown message types are ignored (forward compatibility).
+      return;
+  }
+}
+
+function handleBinaryMessage(conn, buf) {
+  const s = conn.session;
+  if (!s || s.state !== 'approved' || buf.length === 0) return;
+  const type = buf[0];
+  const peer = peerOf(conn);
+  if (!peer) return;
+
+  if (type === 1) {
+    // Screen frame (JPEG): host -> controller, needs view, not paused.
+    if (conn.role !== 'host' || !s.perms.view || s.paused) return;
+    // Live video: if the controller's socket is badly backed up, drop
+    // frames instead of buffering stale pictures in memory.
+    if (peer.socket.writableLength > 6 * 1024 * 1024) return;
+    peer.sendBinary(buf);
+  } else if (type === 2) {
+    // Voice (PCM): either direction, needs voice.
+    if (!s.perms.voice) return;
+    if (peer.socket.writableLength > 2 * 1024 * 1024) return;
+    peer.sendBinary(buf);
+  } else if (type === 3) {
+    // File chunk: byte 1 = numeric file id, rest = data. Needs files.
+    // Never dropped for backpressure — file data must arrive complete.
+    if (!s.perms.files || buf.length < 2) return;
+    peer.sendBinary(buf);
+  }
+  // Unknown binary types are dropped.
+}
+
+function onConnectionClosed(conn) {
+  connections.delete(conn);
+  const s = conn.session;
+  if (!s) return;
+  audit('peer_left');
+  if (conn.role === 'host') {
+    const controller = s.controller;
+    if (s.state === 'approved') audit('ended');
+    destroySession(s);
+    if (controller) controller.sendText({ t: 'peer_left' });
+  } else if (s.state === 'pending') {
+    // Controller left before approval: host keeps waiting on the same code.
+    s.controller = null;
+    s.state = 'waiting';
+    conn.session = null;
+    conn.role = null;
+    s.host.sendText({ t: 'peer_left' });
+  } else {
+    const host = s.host;
+    audit('ended');
+    destroySession(s);
+    host.sendText({ t: 'peer_left' });
+  }
+}
+
+// ------------------------------------------------------------------- HTTP
+
+const LANDING_PAGE = `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>مداد — خادم المساعدة عن بعد</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    background: #0a0a0a; color: #f5ead2;
+    font-family: system-ui, "Segoe UI", Tahoma, Arial, sans-serif;
+    padding: 24px;
+  }
+  .card {
+    max-width: 520px; width: 100%; text-align: center;
+    border: 1px solid #d4af37; border-radius: 20px;
+    padding: 48px 32px; background: #111;
+    box-shadow: 0 0 60px rgba(212, 175, 55, .15);
+  }
+  .mark { font-size: 56px; color: #d4af37; line-height: 1; }
+  h1 { font-size: 44px; color: #d4af37; margin: 12px 0 4px; letter-spacing: 1px; }
+  .sub { color: #cbbd93; font-size: 17px; margin-bottom: 24px; }
+  .status {
+    display: inline-block; border: 1px solid #d4af37; color: #d4af37;
+    border-radius: 999px; padding: 6px 18px; font-size: 15px; margin-bottom: 24px;
+  }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+    background: #d4af37; margin-inline-end: 8px; }
+  p { color: #a99e80; line-height: 1.9; font-size: 15px; }
+  .en { direction: ltr; margin-top: 20px; font-size: 13px; color: #7d7358; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="mark">✦</div>
+    <h1>مداد</h1>
+    <div class="sub">خادم الإشارة والترحيل للمساعدة عن بعد</div>
+    <div class="status"><span class="dot"></span>الخادم يعمل الآن</div>
+    <p>يربط هذا الخادم بين هاتفك وهاتف من يساعدك بكود مؤقت وبموافقتك الصريحة،
+    ويُرحّل الشاشة والصوت والملفات مباشرة دون تخزين أي شيء.</p>
+    <p class="en">Midad signaling &amp; relay server — relay only, nothing is stored.</p>
+  </div>
+</body>
+</html>`;
+
+function healthReport() {
+  const byState = { waiting: 0, pending: 0, approved: 0 };
+  for (const s of sessions.values()) byState[s.state] += 1;
+  return {
+    status: 'ok',
+    service: 'midad-server',
+    uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+    connections: connections.size,
+    sessions: { ...byState, total: sessions.size },
+    audit: { ...auditCounts },
+  };
+}
+
+const server = http.createServer((req, res) => {
+  const path = (req.url || '/').split('?')[0];
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'method_not_allowed' }));
+    return;
+  }
+  if (path === '/health') {
+    const body = JSON.stringify(healthReport());
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(req.method === 'HEAD' ? undefined : body);
+  } else if (path === '/') {
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(req.method === 'HEAD' ? undefined : LANDING_PAGE);
+  } else {
+    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'not_found' }));
+  }
+});
+
+server.on('upgrade', (req, socket, head) => {
+  const key = req.headers['sec-websocket-key'];
+  const upgrade = String(req.headers.upgrade || '').toLowerCase();
+  if (req.method !== 'GET' || upgrade !== 'websocket' || !key) {
+    socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  if (connections.size >= MAX_CONNECTIONS) {
+    socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  const accept = crypto
+    .createHash('sha1')
+    .update(key + WS_GUID)
+    .digest('base64');
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\n' +
+      'Upgrade: websocket\r\n' +
+      'Connection: Upgrade\r\n' +
+      'Sec-WebSocket-Accept: ' + accept + '\r\n' +
+      '\r\n'
+  );
+  socket.setTimeout(0); // upgraded sockets must not inherit HTTP timeouts
+  socket.setNoDelay(true);
+
+  // Behind Render's proxy the real client IP is the first X-Forwarded-For.
+  const forwarded = String(req.headers['x-forwarded-for'] || '')
+    .split(',')[0]
+    .trim();
+  const ip = forwarded || socket.remoteAddress || 'unknown';
+
+  const conn = new WSConnection(socket, ip);
+  connections.add(conn);
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    conn.closed = true;
+    onConnectionClosed(conn);
+  };
+  socket.on('data', (chunk) => conn.feed(chunk));
+  socket.on('error', cleanup);
+  socket.on('close', cleanup);
+  // HTTP upgrade sockets are half-open: a peer that vanishes sends FIN,
+  // which surfaces as 'end' — without this, 'close' may never fire and
+  // the session would hang instead of notifying peer_left.
+  socket.on('end', () => {
+    cleanup();
+    socket.end();
+  });
+  if (head && head.length) conn.feed(head);
+});
+
+server.on('clientError', (err, socket) => {
+  if (socket.writable) {
+    socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+  } else {
+    socket.destroy();
+  }
+});
+
+// Heartbeat: protocol ping every 30s; a peer that misses a pong is dead
+// (mobile networks drop silently) and is terminated so the other side
+// gets peer_left instead of hanging forever.
+const heartbeat = setInterval(() => {
+  for (const conn of connections) {
+    if (!conn.alive) {
+      conn.terminate();
+      continue;
+    }
+    conn.alive = false;
+    conn.sendFrame(0x9, Buffer.alloc(0));
+  }
+}, HEARTBEAT_MS);
+heartbeat.unref();
+
+// Periodic housekeeping for rate-limit and expired-code bookkeeping.
+const housekeeping = setInterval(() => {
+  const now = Date.now();
+  for (const [ip, list] of joinFailures) {
+    const fresh = list.filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS);
+    if (fresh.length) joinFailures.set(ip, fresh);
+    else joinFailures.delete(ip);
+  }
+  for (const [code, at] of expiredCodes) {
+    if (now - at > 30 * 60 * 1000) expiredCodes.delete(code);
+  }
+}, 60 * 1000);
+housekeeping.unref();
+
+function shutdown() {
+  for (const conn of connections) conn.terminate();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 2000).unref();
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`midad-server listening on port ${server.address().port}`);
+});

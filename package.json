@@ -1,0 +1,1 @@
+{"description":"Midad signaling & relay server — zero-dependency Node.js WebSocket relay for Android remote assistance","engines":{"node":">=18"},"main":"server.js","name":"midad-server","private":true,"scripts":{"start":"node server.js","test":"node test.js"},"version":"1.0.0"}
