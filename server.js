@@ -30,7 +30,7 @@ const MAX_PAYLOAD = 2 * 1024 * 1024; // 2 MB per reassembled message
 const MAX_CONNECTIONS = 1000;
 const RATE_LIMIT_MAX = 10; // failed join attempts …
 const RATE_LIMIT_WINDOW_MS = 60 * 1000; // … per IP per minute
-const HEARTBEAT_MS = 30 * 1000;
+const HEARTBEAT_MS = 20 * 1000;
 // How long a session survives one side's socket dropping (host went to
 // Android accessibility settings, MIUI froze the app, mobile NAT died).
 // The side reconnects and resumes with its secret token; only after this
@@ -69,9 +69,9 @@ const auditCounts = {
   resumed: 0,
 };
 const auditLog = [];
-function audit(event) {
+function audit(event, detail) {
   if (event in auditCounts) auditCounts[event] += 1;
-  auditLog.push({ event, at: Date.now() });
+  auditLog.push({ event, at: Date.now(), ...(detail || {}) });
   if (auditLog.length > 1000) auditLog.splice(0, auditLog.length - 1000);
 }
 
@@ -112,6 +112,7 @@ class WSConnection {
     this.closed = false;
     this.gotMessage = false;
     this.idleTimer = null;
+    this.bornAt = Date.now();
   }
 
   sendFrame(opcode, payload) {
@@ -230,6 +231,11 @@ class WSConnection {
 
   // Returns false when parsing should stop (connection closing).
   handleFrame({ fin, opcode, payload }) {
+    // Any frame (ping, text, binary) proves the peer is alive. Until
+    // 1.8 only pong reset the heartbeat, so a proxy/NAT path that ate
+    // control frames got a healthy phone terminated as "dead".
+    this.alive = true;
+    this.missedPongs = 0;
     switch (opcode) {
       case 0x8: {
         // Close: echo a close frame, end socket. Session cleanup runs
@@ -451,6 +457,14 @@ function handleTextMessage(conn, text) {
   }
 
   switch (msg.t) {
+    case 'ping': {
+      // App-level heartbeat: real data frames keep carrier NAT and
+      // proxy idle timers from killing an otherwise quiet session
+      // (approve screen). Control-frame pings alone were not enough.
+      conn.sendText({ t: 'pong' });
+      return;
+    }
+
     case 'create': {
       if (conn.session) return conn.sendError('already_in_session');
       const code = generateCode();
@@ -704,7 +718,9 @@ function onConnectionClosed(conn) {
   // Do NOT destroy the session on a dropped socket: the phone may be in
   // Android settings / frozen by the OEM / on a dead NAT binding. Keep
   // the session for RESUME_GRACE_MS; the side resumes with its token.
-  audit('offline');
+  audit('offline', { role: conn.role, state: s.state,
+    ageSec: Math.floor((Date.now() - (conn.bornAt || Date.now())) / 1000),
+    missedPongs: conn.missedPongs });
   const role = conn.role;
   if (role === 'host' && s.host === conn) s.host = null;
   if (role === 'controller' && s.controller === conn) s.controller = null;
@@ -769,11 +785,16 @@ function healthReport() {
   return {
     status: 'ok',
     service: 'midad-server',
-    version: '1.7',
+    version: '1.8',
     uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
     connections: connections.size,
     sessions: { ...byState, total: sessions.size },
     audit: { ...auditCounts },
+    recent: auditLog.slice(-12).map((e) => ({
+      event: e.event, agoSec: Math.floor((Date.now() - e.at) / 1000),
+      ...(e.role ? { role: e.role, state: e.state, ageSec: e.ageSec,
+        missedPongs: e.missedPongs } : {}),
+    })),
   };
 }
 
@@ -844,7 +865,7 @@ server.on('upgrade', (req, socket, head) => {
   // Greet immediately: the app waits for this hello before sending
   // create/join, so a half-open upgrade can never sit silently with
   // no session code (the 1.3 hang seen on the user's phone).
-  conn.sendText({ t: 'hello', service: 'midad-server', version: '1.7' });
+  conn.sendText({ t: 'hello', service: 'midad-server', version: '1.8' });
   // A connection that never sends create/join is a zombie: close it so
   // the app's watchdog reconnects instead of waiting forever.
   conn.idleTimer = setTimeout(() => {
@@ -887,9 +908,10 @@ const heartbeat = setInterval(() => {
   for (const conn of connections) {
     if (!conn.alive) {
       conn.missedPongs += 1;
-      // Tolerate ~90s of silence (app briefly backgrounded/frozen)
-      // before declaring the peer dead; resume covers longer drops.
-      if (conn.missedPongs >= 3) { conn.terminate(); continue; }
+      // Tolerate ~2 minutes of total silence before declaring the
+      // peer dead; resume covers longer drops. Terminating sooner
+      // was itself a cause of the disconnect/reconnect churn.
+      if (conn.missedPongs >= 6) { conn.terminate(); continue; }
     }
     conn.alive = false;
     conn.sendFrame(0x9, Buffer.alloc(0));
