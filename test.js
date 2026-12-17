@@ -284,6 +284,24 @@ function startServer(extraEnv) {
   });
 }
 
+function httpPost(port, pathName, obj) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify(obj);
+    const req = http.request(
+      { host: '127.0.0.1', port, path: pathName, method: 'POST',
+        headers: { 'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(body) } },
+      (res) => {
+        let data = '';
+        res.on('data', (d) => (data += d));
+        res.on('end', () => resolve({ status: res.statusCode,
+          body: data, json: JSON.parse(data || '{}') }));
+      });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
 function httpGet(port, pathName) {
   return new Promise((resolve, reject) => {
     http
@@ -364,11 +382,14 @@ async function mainFlow() {
 
     ctrl.sendText({ t: 'gesture', kind: 'tap', x: 0.1, y: 0.2 });
     ctrl.sendText({ t: 'nav', action: 'back' });
-    ctrl.sendText({ t: 'text', value: 'مرحبا' });
     await host.expectNone(
-      (m) => m.kind === 'text' && m.data && ['gesture', 'nav', 'text'].includes(m.data.t),
-      'gesture/nav/text dropped without touch permission'
+      (m) => m.kind === 'text' && m.data && ['gesture', 'nav'].includes(m.data.t),
+      'gesture/nav dropped without touch permission'
     );
+    ctrl.sendText({ t: 'text', text: 'مرحبا' });
+    const textMsg = await host.waitText('text');
+    check('text relayed with clipboard permission even without touch',
+      textMsg.text === 'مرحبا');
 
     ctrl.sendText({ t: 'quality', profile: 'balanced' });
     const quality = await host.waitText('quality');
@@ -414,9 +435,10 @@ async function mainFlow() {
       permsMsg.perms.touch === true && permsMsg.perms.voice === true && permsMsg.perms.view === true
     );
 
-    ctrl.sendText({ t: 'gesture', kind: 'swipe', x1: 0.2, y1: 0.8, x2: 0.2, y2: 0.3, ms: 250 });
+    ctrl.sendText({ t: 'gesture', kind: 'swipe', x: 0.2, y: 0.8, x2: 0.2, y2: 0.3, dur: 250 });
     const gesture = await host.waitText('gesture');
-    check('gesture relayed with touch permission, fields preserved', gesture.kind === 'swipe' && gesture.ms === 250);
+    check('gesture relayed with touch permission, fields preserved',
+      gesture.kind === 'swipe' && gesture.dur === 250 && gesture.x === 0.2);
 
     ctrl.sendBinary(audio);
     const gotAudio = await host.waitFor((m) => m.kind === 'binary', 'audio after voice perm');
@@ -477,9 +499,10 @@ async function mainFlow() {
     await ctrl3.waitText('waiting');
     await host2.waitText('request');
     host2.sendText({ t: 'reject' });
-    const rejHost = await host2.waitText('rejected');
+    const rejHost = await host2.waitText('request_rejected');
     const rejCtrl = await ctrl3.waitText('rejected');
-    check('reject -> both sides get rejected', !!rejHost && !!rejCtrl);
+    check('reject -> controller rejected, host back to waiting',
+      rejHost.t === 'request_rejected' && rejCtrl.t === 'rejected');
 
     ctrl3.sendText({ t: 'join', code: created2.code, name: 'متحكم٣', device: 'Y' });
     const waiting3 = await ctrl3.waitText('waiting');
@@ -564,6 +587,104 @@ async function mainFlow() {
     host7.sendText({ t: 'end' });
     await ctrl5.waitText('ended');
     stale.close(); host6.close(); host7.close(); ctrl5.close();
+
+    // ---- 2.0 full-audit scenarios ----
+    // (a) Atomic approve-in-resume + join into pending/approved refused.
+    const hA = await RawWS.connect(port);
+    const cA = await RawWS.connect(port);
+    hA.sendText({ t: 'create', name: 'مضيفA', device: 'D', instance: 'inst-hA' });
+    const createdA = await hA.waitText('created');
+    cA.sendText({ t: 'join', code: createdA.code, name: 'متحكمA', device: 'E', instance: 'inst-cA' });
+    const waitingA = await cA.waitText('waiting');
+    await hA.waitText('request');
+    cA.destroy();
+    await hA.waitText('peer_offline');
+    const cHijack = await RawWS.connect(port);
+    cHijack.sendText({ t: 'join', code: createdA.code, name: 'خاطف', device: 'X' });
+    const hijackErr = await cHijack.waitText('error');
+    check('join into pending (controller offline) -> session_busy',
+      hijackErr.msg === 'session_busy', hijackErr.msg);
+    cHijack.close();
+    hA.destroy();
+    await sleep(150);
+    const hA2 = await RawWS.connect(port);
+    hA2.sendText({ t: 'resume', code: createdA.code, role: 'host',
+      token: createdA.token, instance: 'inst-hA', lastClose: 'eof',
+      approvePerms: { view: true, touch: true, files: true, clipboard: true } });
+    const approvedA = await hA2.waitText('approved');
+    check('atomic approve-in-resume approves even with controller offline',
+      approvedA.perms.touch === true);
+    const cHijack2 = await RawWS.connect(port);
+    cHijack2.sendText({ t: 'join', code: createdA.code, name: 'خاطف٢', device: 'X' });
+    const hijack2Err = await cHijack2.waitText('error');
+    check('join into approved (controller offline) -> session_busy',
+      hijack2Err.msg === 'session_busy', hijack2Err.msg);
+    cHijack2.close();
+    const cA2 = await RawWS.connect(port);
+    cA2.sendText({ t: 'resume', code: createdA.code, role: 'controller',
+      token: waitingA.token, instance: 'inst-cA' });
+    const cApprovedA = await cA2.waitText('approved');
+    check('controller resume after atomic approve -> approved',
+      cApprovedA.perms.view === true);
+    hA2.sendText({ t: 'end' });
+    await cA2.waitText('ended');
+    hA2.close(); cA2.close();
+
+    // (b) HTTPS approve fallback with host token; wrong token refused.
+    const hB = await RawWS.connect(port);
+    const cB = await RawWS.connect(port);
+    hB.sendText({ t: 'create', name: 'مضيفB', device: 'D', instance: 'inst-hB' });
+    const createdB = await hB.waitText('created');
+    cB.sendText({ t: 'join', code: createdB.code, name: 'متحكمB', device: 'E', instance: 'inst-cB' });
+    await cB.waitText('waiting');
+    await hB.waitText('request');
+    const badHttps = await httpPost(port, '/approve',
+      { code: createdB.code, token: 'wrong', perms: { view: true } });
+    check('HTTPS approve wrong token -> 403', badHttps.status === 403,
+      String(badHttps.status));
+    hB.destroy(); // host WS churns/dies: approve must still land via HTTPS
+    await cB.waitText('peer_offline');
+    const okHttps = await httpPost(port, '/approve',
+      { code: createdB.code, token: createdB.token,
+        perms: { view: true, touch: true, files: false, clipboard: true } });
+    check('HTTPS approve with host token -> 200 approved',
+      okHttps.status === 200 && okHttps.json.state === 'approved',
+      okHttps.body);
+    const cApprovedB = await cB.waitText('approved');
+    check('controller notified of HTTPS approve', cApprovedB.perms.touch === true);
+    const okHttps2 = await httpPost(port, '/approve',
+      { code: createdB.code, token: createdB.token,
+        perms: { view: true, touch: true } });
+    check('HTTPS approve idempotent', okHttps2.status === 200);
+    const endHttps = await httpPost(port, '/end',
+      { code: createdB.code, token: createdB.token, role: 'host' });
+    check('HTTPS end with host token -> 200', endHttps.status === 200);
+    await cB.waitText('ended');
+    cB.close();
+
+    // (c) Competing-instance resume guard: different instance cannot
+    // terminate a live recently-active socket; same instance can.
+    const hC = await RawWS.connect(port);
+    const cC = await RawWS.connect(port);
+    hC.sendText({ t: 'create', name: 'مضيفC', device: 'D', instance: 'inst-1' });
+    const createdC = await hC.waitText('created');
+    cC.sendText({ t: 'join', code: createdC.code, name: 'متحكمC', device: 'E', instance: 'inst-cC' });
+    await cC.waitText('waiting');
+    await hC.waitText('request');
+    const hOther = await RawWS.connect(port);
+    hOther.sendText({ t: 'resume', code: createdC.code, role: 'host',
+      token: createdC.token, instance: 'inst-2' });
+    const busyErr2 = await hOther.waitText('error');
+    check('resume from different instance while host live -> resume_busy',
+      busyErr2.msg === 'resume_busy', busyErr2.msg);
+    hOther.close();
+    hC.sendText({ t: 'approve', perms: { view: true, touch: true } });
+    await hC.waitText('approved');
+    await cC.waitText('approved');
+    check('original host still approves after resume_busy', true);
+    hC.sendText({ t: 'end' });
+    await cC.waitText('ended');
+    hC.close(); cC.close();
 
     await sleep(200);
     const health1 = JSON.parse((await httpGet(port, '/health')).body);

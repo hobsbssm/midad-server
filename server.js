@@ -68,6 +68,8 @@ const auditCounts = {
   offline: 0,
   resumed: 0,
   approve_invalid: 0,
+  approve_https: 0,
+  resume_busy: 0,
 };
 const auditLog = [];
 function audit(event, detail) {
@@ -114,6 +116,9 @@ class WSConnection {
     this.gotMessage = false;
     this.idleTimer = null;
     this.bornAt = Date.now();
+    this.instance = '';
+    this.lastFrameAt = Date.now();
+    this.closeReason = '';
   }
 
   sendFrame(opcode, payload) {
@@ -141,6 +146,7 @@ class WSConnection {
   close(code, reason) {
     if (this.closed) return;
     this.closed = true;
+    this.closeReason = reason || ('close_' + (code || 1000));
     const reasonBuf = Buffer.from(reason || '', 'utf8').subarray(0, 123);
     const payload = Buffer.alloc(2 + reasonBuf.length);
     payload.writeUInt16BE(code || 1000, 0);
@@ -158,6 +164,7 @@ class WSConnection {
   terminate() {
     if (this.closed) return;
     this.closed = true;
+    if (!this.closeReason) this.closeReason = 'terminated';
     this.socket.destroy();
   }
 
@@ -237,6 +244,7 @@ class WSConnection {
     // control frames got a healthy phone terminated as "dead".
     this.alive = true;
     this.missedPongs = 0;
+    this.lastFrameAt = Date.now();
     switch (opcode) {
       case 0x8: {
         // Close: echo a close frame, end socket. Session cleanup runs
@@ -395,6 +403,32 @@ function tokenOk(given, expected) {
   const a = Buffer.from(given), b = Buffer.from(expected);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
+function cleanInstance(v) {
+  return typeof v === 'string' ? v.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) : '';
+}
+function cleanCloseReason(v) {
+  return typeof v === 'string' ? v.replace(/[^A-Za-z0-9_:. -]/g, '').slice(0, 48) : '';
+}
+// Single approve path for WS approve, atomic approve-in-resume and the
+// HTTPS fallback. Idempotent: re-approve re-sends the approved state.
+function applyApprove(session, permsInput, source) {
+  if (!session || !session.controllerToken ||
+      (session.state !== 'pending' && session.state !== 'approved')) return false;
+  const first = session.state === 'pending';
+  session.perms = coercePerms(permsInput);
+  session.state = 'approved';
+  if (first) audit('approved');
+  if (source === 'https') audit('approve_https');
+  if (session.host) session.host.sendText({
+    t: 'approved', perms: session.perms,
+    peer: { name: session.controllerInfo.name, device: session.controllerInfo.device },
+  });
+  if (session.controller) session.controller.sendText({
+    t: 'approved', perms: session.perms,
+    peer: { name: session.hostInfo.name, device: session.hostInfo.device },
+  });
+  return true;
+}
 // Re-send the current state to a side that just resumed, so its UI lands
 // exactly where it was (code / incoming request / waiting / approved).
 function sendState(session, role) {
@@ -483,6 +517,8 @@ function handleTextMessage(conn, text) {
         controllerToken: null,
         hostInfo: cleanInfo(msg),
         controllerInfo: { name: '', device: '' },
+        hostInstance: cleanInstance(msg.instance),
+        controllerInstance: '',
       };
       // The code is a join window: if nobody was approved within the TTL,
       // the session dies. An approved session is never cut off by the TTL.
@@ -495,6 +531,7 @@ function handleTextMessage(conn, text) {
       sessions.set(code, session);
       conn.session = session;
       conn.role = 'host';
+      conn.instance = session.hostInstance;
       conn.info = cleanInfo(msg);
       audit('created');
       conn.sendText({
@@ -522,7 +559,12 @@ function handleTextMessage(conn, text) {
         recordJoinFailure(conn.ip);
         return conn.sendError('expired_code');
       }
-      if (session.controller) {
+      // Join is only for a waiting session. A pending/approved session
+      // whose controller socket dropped must be resumed with its secret
+      // token - never re-joined by whoever knows the code (full-audit
+      // finding: approved session with offline controller was joinable
+      // with no host approval at all).
+      if (session.state !== 'waiting' || session.controller) {
         recordJoinFailure(conn.ip);
         return conn.sendError('session_busy');
       }
@@ -530,8 +572,10 @@ function handleTextMessage(conn, text) {
       session.state = 'pending';
       session.controllerToken = newToken();
       session.controllerInfo = cleanInfo(msg);
+      session.controllerInstance = cleanInstance(msg.instance);
       conn.session = session;
       conn.role = 'controller';
+      conn.instance = session.controllerInstance;
       conn.info = session.controllerInfo;
       audit('joined');
       if (session.host) session.host.sendText({
@@ -545,32 +589,11 @@ function handleTextMessage(conn, text) {
 
     case 'approve': {
       const s = conn.session;
-      // Idempotent: a host re-sending approve (lost ack / double tap)
-      // gets the approved state re-sent instead of invalid_state,
-      // which previously left the approve screen looking dead.
-      if (!s || conn.role !== 'host' || !s.controllerToken ||
-          (s.state !== 'pending' && s.state !== 'approved')) {
-        // 1.9 diagnostics: approve arriving on a socket that is not
-        // bound to the session (the 1.8 competing-sockets loop) is
-        // now visible in /health instead of vanishing silently.
+      if (!s || conn.role !== 'host' || !applyApprove(s, msg.perms, 'ws')) {
         audit('approve_invalid', { role: conn.role || 'none',
           state: s ? s.state : 'none' });
         return conn.sendError('invalid_state');
       }
-      const first = s.state === 'pending';
-      s.perms = coercePerms(msg.perms);
-      s.state = 'approved';
-      if (first) audit('approved');
-      if (s.host) s.host.sendText({
-        t: 'approved',
-        perms: s.perms,
-        peer: { name: s.controllerInfo.name, device: s.controllerInfo.device },
-      });
-      if (s.controller) s.controller.sendText({
-        t: 'approved',
-        perms: s.perms,
-        peer: { name: s.hostInfo.name, device: s.hostInfo.device },
-      });
       return;
     }
 
@@ -587,7 +610,10 @@ function handleTextMessage(conn, text) {
       controller.session = null;
       controller.role = null;
       audit('rejected');
-      conn.sendText({ t: 'rejected' });
+      // Host must NOT get 'rejected': its client treated that as
+      // session-over and destroyed the waiting session (full-audit
+      // finding). Host returns to waiting for another request.
+      conn.sendText({ t: 'request_rejected' });
       if (controller) controller.sendText({ t: 'rejected' });
       return;
     }
@@ -619,13 +645,30 @@ function handleTextMessage(conn, text) {
     }
 
     // Controller commands: relayed to the host only when permitted.
+    // Text is gated by the clipboard permission, not touch (full-audit
+    // finding: text was dropped unless touch was also granted).
     case 'gesture':
-    case 'nav':
+    case 'nav': {
+      const s = conn.session;
+      if (!s || conn.role !== 'controller' || s.state !== 'approved') return;
+      if (!s.perms.touch || !s.host) return;
+      if (msg.t === 'gesture') {
+        const clamp = (v) => Math.min(1, Math.max(0, Number(v) || 0));
+        s.host.sendText({ t: 'gesture',
+          kind: ['tap', 'long', 'swipe'].includes(msg.kind) ? msg.kind : 'tap',
+          x: clamp(msg.x), y: clamp(msg.y), x2: clamp(msg.x2), y2: clamp(msg.y2),
+          dur: Math.min(2000, Math.max(0, Number(msg.dur) || 150)) });
+      } else if (['back', 'home', 'recents'].includes(msg.action)) {
+        s.host.sendText({ t: 'nav', action: msg.action });
+      }
+      return;
+    }
     case 'text': {
       const s = conn.session;
       if (!s || conn.role !== 'controller' || s.state !== 'approved') return;
-      if (!s.perms.touch) return; // dropped: no touch permission
-      if (s.host) s.host.sendText(msg);
+      if (!s.perms.clipboard || !s.host) return;
+      s.host.sendText({ t: 'text',
+        text: typeof msg.text === 'string' ? msg.text.slice(0, 2000) : '' });
       return;
     }
 
@@ -667,19 +710,46 @@ function handleTextMessage(conn, text) {
       if (!session || !role || !tokenOk(msg.token, expected)) {
         return conn.sendError('resume_failed');
       }
+      const instance = cleanInstance(msg.instance);
       const old = role === 'host' ? session.host : session.controller;
-      if (old && old !== conn) { old.session = null; old.role = null; old.terminate(); }
-      if (role === 'host') session.host = conn; else session.controller = conn;
+      const knownInstance = role === 'host'
+        ? session.hostInstance : session.controllerInstance;
+      // Competing-instance guard (1.9 live loop: host resumed every
+      // ~5s, each resume terminating the previous socket, approve
+      // never landing). If a DIFFERENT app instance holds a live,
+      // recently-active socket for this role, do not terminate it -
+      // tell the newcomer to back off. Same instance (normal socket
+      // drop) and stale sockets always win immediately.
+      if (old && old !== conn && instance && knownInstance &&
+          instance !== knownInstance && !old.closed &&
+          Date.now() - old.lastFrameAt < 15000) {
+        audit('resume_busy', { role, state: session.state });
+        return conn.sendError('resume_busy');
+      }
+      if (old && old !== conn) {
+        old.session = null; old.role = null;
+        old.closeReason = 'replaced_by_resume';
+        old.terminate();
+      }
+      if (role === 'host') { session.host = conn; if (instance) session.hostInstance = instance; }
+      else { session.controller = conn; if (instance) session.controllerInstance = instance; }
       conn.session = session;
       conn.role = role;
+      conn.instance = instance || knownInstance;
       conn.info = role === 'host' ? session.hostInfo : session.controllerInfo;
-      audit('resumed', { role, state: session.state });
+      audit('resumed', { role, state: session.state,
+        lastClose: cleanCloseReason(msg.lastClose) || undefined });
       if (session.host && session.controller && session.graceTimer) {
         clearTimeout(session.graceTimer); session.graceTimer = null;
       }
-      sendState(session, role);
+      // Atomic approve-in-resume: a queued approve rides the resume
+      // message itself, so even if this socket dies a second later
+      // the session is approved and the next resume replays it.
+      const atomicApprove = role === 'host' && msg.approvePerms &&
+        applyApprove(session, msg.approvePerms, 'resume');
+      if (!atomicApprove) sendState(session, role);
       const peer = peerOf(conn);
-      if (peer) peer.sendText({ t: 'peer_back' });
+      if (peer && !atomicApprove) peer.sendText({ t: 'peer_back' });
       return;
     }
 
@@ -726,7 +796,7 @@ function onConnectionClosed(conn) {
   // the session for RESUME_GRACE_MS; the side resumes with its token.
   audit('offline', { role: conn.role, state: s.state,
     ageSec: Math.floor((Date.now() - (conn.bornAt || Date.now())) / 1000),
-    missedPongs: conn.missedPongs });
+    missedPongs: conn.missedPongs, reason: conn.closeReason || 'socket_close' });
   const role = conn.role;
   if (role === 'host' && s.host === conn) s.host = null;
   if (role === 'controller' && s.controller === conn) s.controller = null;
@@ -791,7 +861,7 @@ function healthReport() {
   return {
     status: 'ok',
     service: 'midad-server',
-    version: '1.9',
+    version: '2.0',
     uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
     connections: connections.size,
     sessions: { ...byState, total: sessions.size },
@@ -799,13 +869,81 @@ function healthReport() {
     recent: auditLog.slice(-12).map((e) => ({
       event: e.event, agoSec: Math.floor((Date.now() - e.at) / 1000),
       ...(e.role ? { role: e.role, state: e.state, ageSec: e.ageSec,
-        missedPongs: e.missedPongs } : {}),
+        missedPongs: e.missedPongs, reason: e.reason,
+        lastClose: e.lastClose } : {}),
     })),
   };
 }
 
+// HTTPS fallback for the critical host actions. The 1.9 live failure
+// was a WebSocket that churned every few seconds so the approve frame
+// never landed, while plain HTTPS to this server worked fine. The
+// host proves itself with its secret resume token (never the join
+// code alone); approve is idempotent, exactly like the WS path.
+function handleHttpsAction(req, res, path) {
+  let body = '';
+  req.on('data', (d) => {
+    body += d;
+    if (body.length > 16384) req.destroy();
+  });
+  req.on('end', () => {
+    const json = (status, obj) => {
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+      res.end(JSON.stringify(obj));
+    };
+    let msg;
+    try { msg = JSON.parse(body); } catch (_) { return json(400, { error: 'bad_json' }); }
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    const ip = forwarded || req.socket.remoteAddress || 'unknown';
+    if (rateLimited(ip)) return json(429, { error: 'rate_limited' });
+    const code = normalizeCode(msg.code);
+    const session = code ? sessions.get(code) : undefined;
+    const role = path === '/end' && msg.role === 'controller' ? 'controller' : 'host';
+    const expected = session
+      ? (role === 'host' ? session.hostToken : session.controllerToken) : null;
+    if (!session || !tokenOk(msg.token, expected)) {
+      recordJoinFailure(ip);
+      return json(403, { error: 'invalid_token' });
+    }
+    if (path === '/approve') {
+      if (!applyApprove(session, msg.perms, 'https')) {
+        return json(409, { error: 'invalid_state', state: session.state });
+      }
+      return json(200, { ok: true, state: 'approved', perms: session.perms });
+    }
+    if (path === '/reject') {
+      if (session.state !== 'pending' || !session.controller) {
+        return json(409, { error: 'invalid_state', state: session.state });
+      }
+      const controller = session.controller;
+      session.controller = null;
+      session.controllerToken = null;
+      session.controllerInfo = { name: '', device: '' };
+      session.controllerInstance = '';
+      session.state = 'waiting';
+      if (controller) {
+        controller.session = null; controller.role = null;
+        controller.sendText({ t: 'rejected' });
+      }
+      if (session.host) session.host.sendText({ t: 'request_rejected' });
+      audit('rejected');
+      return json(200, { ok: true, state: 'waiting' });
+    }
+    const peer = role === 'host' ? session.controller : session.host;
+    audit('ended');
+    destroySession(session);
+    if (peer) peer.sendText({ t: 'ended' });
+    return json(200, { ok: true, state: 'ended' });
+  });
+}
+
 const server = http.createServer((req, res) => {
   const path = (req.url || '/').split('?')[0];
+  if (req.method === 'POST' &&
+      (path === '/approve' || path === '/reject' || path === '/end')) {
+    return handleHttpsAction(req, res, path);
+  }
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ error: 'method_not_allowed' }));
@@ -871,11 +1009,11 @@ server.on('upgrade', (req, socket, head) => {
   // Greet immediately: the app waits for this hello before sending
   // create/join, so a half-open upgrade can never sit silently with
   // no session code (the 1.3 hang seen on the user's phone).
-  conn.sendText({ t: 'hello', service: 'midad-server', version: '1.9' });
+  conn.sendText({ t: 'hello', service: 'midad-server', version: '2.0' });
   // A connection that never sends create/join is a zombie: close it so
   // the app's watchdog reconnects instead of waiting forever.
   conn.idleTimer = setTimeout(() => {
-    if (!conn.gotMessage) conn.close(1001, 'idle: no create/join');
+    if (!conn.gotMessage) conn.close(1001, 'idle_no_message');
   }, 30 * 1000);
   if (conn.idleTimer.unref) conn.idleTimer.unref();
   let cleaned = false;
@@ -917,7 +1055,7 @@ const heartbeat = setInterval(() => {
       // Tolerate ~2 minutes of total silence before declaring the
       // peer dead; resume covers longer drops. Terminating sooner
       // was itself a cause of the disconnect/reconnect churn.
-      if (conn.missedPongs >= 6) { conn.terminate(); continue; }
+      if (conn.missedPongs >= 6) { conn.closeReason = 'heartbeat_timeout'; conn.terminate(); continue; }
     }
     conn.alive = false;
     conn.sendFrame(0x9, Buffer.alloc(0));
