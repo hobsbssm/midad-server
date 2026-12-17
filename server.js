@@ -67,6 +67,7 @@ const auditCounts = {
   peer_left: 0,
   offline: 0,
   resumed: 0,
+  approve_invalid: 0,
 };
 const auditLog = [];
 function audit(event, detail) {
@@ -549,6 +550,11 @@ function handleTextMessage(conn, text) {
       // which previously left the approve screen looking dead.
       if (!s || conn.role !== 'host' || !s.controllerToken ||
           (s.state !== 'pending' && s.state !== 'approved')) {
+        // 1.9 diagnostics: approve arriving on a socket that is not
+        // bound to the session (the 1.8 competing-sockets loop) is
+        // now visible in /health instead of vanishing silently.
+        audit('approve_invalid', { role: conn.role || 'none',
+          state: s ? s.state : 'none' });
         return conn.sendError('invalid_state');
       }
       const first = s.state === 'pending';
@@ -667,7 +673,7 @@ function handleTextMessage(conn, text) {
       conn.session = session;
       conn.role = role;
       conn.info = role === 'host' ? session.hostInfo : session.controllerInfo;
-      audit('resumed');
+      audit('resumed', { role, state: session.state });
       if (session.host && session.controller && session.graceTimer) {
         clearTimeout(session.graceTimer); session.graceTimer = null;
       }
@@ -785,7 +791,7 @@ function healthReport() {
   return {
     status: 'ok',
     service: 'midad-server',
-    version: '1.8',
+    version: '1.9',
     uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
     connections: connections.size,
     sessions: { ...byState, total: sessions.size },
@@ -865,7 +871,7 @@ server.on('upgrade', (req, socket, head) => {
   // Greet immediately: the app waits for this hello before sending
   // create/join, so a half-open upgrade can never sit silently with
   // no session code (the 1.3 hang seen on the user's phone).
-  conn.sendText({ t: 'hello', service: 'midad-server', version: '1.8' });
+  conn.sendText({ t: 'hello', service: 'midad-server', version: '1.9' });
   // A connection that never sends create/join is a zombie: close it so
   // the app's watchdog reconnects instead of waiting forever.
   conn.idleTimer = setTimeout(() => {

@@ -528,6 +528,43 @@ async function mainFlow() {
     host3.close();
     ctrl4.close();
 
+    // 1.9 exact 1.8 loop at protocol level: competing resumes. The
+    // newest resume wins; approve on the stale (unbound) socket is
+    // rejected + audited, approve on the bound socket works.
+    const host5 = await RawWS.connect(port);
+    const ctrl5 = await RawWS.connect(port);
+    host5.sendText({ t: 'create', name: 'مضيف٥', device: 'D' });
+    const created5 = await host5.waitText('created');
+    ctrl5.sendText({ t: 'join', code: created5.code, name: 'متحكم٥', device: 'E' });
+    await ctrl5.waitText('waiting');
+    await host5.waitText('request');
+    const stale = await RawWS.connect(port);
+    stale.sendText({ t: 'approve', perms: { view: true, touch: true } });
+    const staleErr = await stale.waitText('error');
+    check('approve on unbound socket -> invalid_state', staleErr.msg === 'invalid_state');
+    host5.destroy();
+    await ctrl5.waitText('peer_offline');
+    const host6 = await RawWS.connect(port);
+    host6.sendText({ t: 'resume', code: created5.code, role: 'host', token: created5.token });
+    await host6.waitText('request');
+    const host7 = await RawWS.connect(port);
+    host7.sendText({ t: 'resume', code: created5.code, role: 'host', token: created5.token });
+    await host7.waitText('request');
+    check('second competing resume wins and re-sends request', true);
+    host7.sendText({ t: 'approve', perms: { view: true, touch: true, files: true, clipboard: true } });
+    await host7.waitText('approved');
+    await ctrl5.waitText('approved');
+    check('approve on newest bound socket works', true);
+    const healthRace = JSON.parse((await httpGet(port, '/health')).body);
+    check('approve_invalid audited', healthRace.audit.approve_invalid >= 1,
+      JSON.stringify(healthRace.audit));
+    check('resumed recent carries role/state',
+      healthRace.recent.some((e) => e.event === 'resumed' && e.role === 'host' && e.state),
+      JSON.stringify(healthRace.recent));
+    host7.sendText({ t: 'end' });
+    await ctrl5.waitText('ended');
+    stale.close(); host6.close(); host7.close(); ctrl5.close();
+
     await sleep(200);
     const health1 = JSON.parse((await httpGet(port, '/health')).body);
     check(
