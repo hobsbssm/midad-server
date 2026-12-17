@@ -47,6 +47,7 @@ const startedAt = Date.now();
 // In-memory audit: event counts + a capped ring of {event, at}.
 // No names, codes, IPs or content are recorded. /health exposes counts only.
 const auditCounts = {
+  connected: 0,
   created: 0,
   joined: 0,
   approved: 0,
@@ -96,6 +97,8 @@ class WSConnection {
     this.info = { name: '', device: '' };
     this.alive = true; // heartbeat: set false on ping, true on pong
     this.closed = false;
+    this.gotMessage = false;
+    this.idleTimer = null;
   }
 
   sendFrame(opcode, payload) {
@@ -275,6 +278,10 @@ class WSConnection {
   }
 
   deliver(opcode, payload) {
+    if (!this.gotMessage) {
+      this.gotMessage = true;
+      if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
+    }
     if (opcode === 0x1) {
       let text;
       try {
@@ -672,6 +679,7 @@ function healthReport() {
   return {
     status: 'ok',
     service: 'midad-server',
+    version: '1.4',
     uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
     connections: connections.size,
     sessions: { ...byState, total: sessions.size },
@@ -742,11 +750,23 @@ server.on('upgrade', (req, socket, head) => {
 
   const conn = new WSConnection(socket, ip);
   connections.add(conn);
+  audit('connected');
+  // Greet immediately: the app waits for this hello before sending
+  // create/join, so a half-open upgrade can never sit silently with
+  // no session code (the 1.3 hang seen on the user's phone).
+  conn.sendText({ t: 'hello', service: 'midad-server', version: '1.4' });
+  // A connection that never sends create/join is a zombie: close it so
+  // the app's watchdog reconnects instead of waiting forever.
+  conn.idleTimer = setTimeout(() => {
+    if (!conn.gotMessage) conn.close(1001, 'idle: no create/join');
+  }, 30 * 1000);
+  if (conn.idleTimer.unref) conn.idleTimer.unref();
   let cleaned = false;
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
     conn.closed = true;
+    if (conn.idleTimer) { clearTimeout(conn.idleTimer); conn.idleTimer = null; }
     onConnectionClosed(conn);
   };
   socket.on('data', (chunk) => conn.feed(chunk));
